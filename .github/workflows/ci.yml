@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - name: Unit tests
+        run: npm test
+      - name: Packaging test (tsup build, ESM/CJS)
+        run: npm run test:packaging
+      - name: Contract tests (Prism)
+        run: npx vitest run test/contract
+        env:
+          PRISM: '1'
+      - run: npm run build
+      - name: Pack once and verify tarball contents
+        run: |
+          # The build step above already produced dist/, so skip the prepack rebuild. The same tarball is reused
+          # by the package-lint step below (single pack).
+          mkdir -p "$RUNNER_TEMP/ci-pack"
+          npm pack --json --ignore-scripts --pack-destination "$RUNNER_TEMP/ci-pack" > "$RUNNER_TEMP/ci-pack/pack.json"
+          NAME="$(node -p "require(process.env.RUNNER_TEMP + '/ci-pack/pack.json')[0].filename")"
+          TARBALL="$RUNNER_TEMP/ci-pack/$NAME"
+          echo "TARBALL=$TARBALL" >> "$GITHUB_ENV"
+          node scripts/check-pack-exports.mjs "$RUNNER_TEMP/ci-pack/pack.json"
+          tar -tzf "$TARBALL"
+          for f in package/dist/index.js package/dist/index.cjs package/dist/index.d.ts; do
+            tar -tzf "$TARBALL" | grep -qx "$f" || { echo "::error::Tarball is missing $f"; exit 1; }
+          done
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+      - name: Package lint (publint, attw) on the packed tarball
+        if: matrix.node == '24'
+        run: |
+          npx --yes publint@0.3.25 "$TARBALL"
+          npx --yes @arethetypeswrong/cli@0.18.5 "$TARBALL"
+
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4.9.0
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: never

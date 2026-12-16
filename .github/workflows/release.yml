@@ -1,0 +1,132 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      tarball: ${{ steps.pack.outputs.tarball }}
+      tarball_sha256: ${{ steps.digest.outputs.tarball_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - name: Require tagged commit to be reachable from origin/main
+        run: |
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::Tag commit is not reachable from origin/main; refusing to release"
+            exit 1
+          fi
+      - name: Tag must equal package.json version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::Tag $TAG does not match package.json version v$VERSION"
+            exit 1
+          fi
+      - run: npm ci
+      - name: Audit the whole tree, build toolchain included (re-run at tag time)
+        run: npm audit --audit-level=high
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test -- --exclude '**/contract/**'
+      - run: npm run build
+      - name: Pack
+        id: pack
+        run: |
+          # The build step above already produced dist/, so skip the prepack rebuild (single build).
+          mkdir -p "$RUNNER_TEMP/pack" dist-pack
+          npm pack --json --ignore-scripts --pack-destination "$RUNNER_TEMP/pack" > "$RUNNER_TEMP/pack.json"
+          NAME="$(node -p "require(process.env.RUNNER_TEMP + '/pack.json')[0].filename")"
+          mv "$RUNNER_TEMP/pack/$NAME" "dist-pack/$NAME"
+          echo "tarball=$NAME" >> "$GITHUB_OUTPUT"
+      - name: Record the tarball sha256
+        id: digest
+        env:
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+        run: |
+          DIGEST="$(sha256sum "dist-pack/$TARBALL" | cut -d' ' -f1)"
+          echo "tarball_sha256=$DIGEST" >> "$GITHUB_OUTPUT"
+      - name: Verify every file referenced by exports/main/types is in the tarball
+        env:
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+        run: |
+          node scripts/check-pack-exports.mjs "$RUNNER_TEMP/pack.json"
+          tar -tzf "dist-pack/$TARBALL"
+          for f in package/dist/index.js package/dist/index.cjs package/dist/index.d.ts package/dist/index.d.cts; do
+            tar -tzf "dist-pack/$TARBALL" | grep -qx "$f" || { echo "::error::Tarball is missing $f"; exit 1; }
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-tarball
+          path: dist-pack/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - run: npm ci
+      - name: Contract tests (Prism)
+        run: PRISM=1 npx vitest run test/contract
+
+  publish:
+    needs: [build, contract]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-tarball
+          path: tarball
+      - name: Pin npm (trusted publishing needs >= 11.5.1)
+        run: npm install --global npm@12.2.3
+      - name: Verify the downloaded tarball sha256 matches the build job
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          EXPECTED: ${{ needs.build.outputs.tarball_sha256 }}
+        run: |
+          ACTUAL="$(sha256sum "tarball/$TARBALL" | cut -d' ' -f1)"
+          if [ -z "$EXPECTED" ] || [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::Downloaded tarball sha256 $ACTUAL does not match build output $EXPECTED"
+            exit 1
+          fi
+      - name: Publish the packed tarball
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+        run: npm publish "./tarball/$TARBALL" --access public
