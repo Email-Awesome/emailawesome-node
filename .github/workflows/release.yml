@@ -129,4 +129,4 @@ jobs:
       - name: Publish the packed tarball
         env:
           TARBALL: ${{ needs.build.outputs.tarball }}
-        run: npm publish "./tarball/$TARBALL" --access public
+        run: npm stage publish "./tarball/$TARBALL" --access public
