@@ -30,7 +30,7 @@ describe('release.yml tag-time audit gates', () => {
   it('runs the whole-tree audit before any publish step', () => {
     const text = read('.github/workflows/release.yml');
     const audit = text.indexOf('npm audit --audit-level=high');
-    const publish = text.search(/npm publish/);
+    const publish = text.search(/npm (?:stage )?publish/);
     expect(audit).toBeGreaterThanOrEqual(0);
     if (publish >= 0) expect(audit).toBeLessThan(publish);
   });
@@ -138,7 +138,7 @@ describe('release.yml tarball digest handoff (owner decision 1)', () => {
     expect(upload).toBeGreaterThan(digest);
   });
 
-  it('publish verifies the downloaded tarball sha256 against the build output before npm publish', () => {
+  it('publish verifies the downloaded tarball sha256 against the build output before publishing', () => {
     const outName = Object.keys(build().outputs ?? {}).find((k) => /sha256|digest/i.test(k)) ?? '';
     expect(outName).not.toBe('');
     const steps = publish().steps ?? [];
@@ -148,7 +148,7 @@ describe('release.yml tarball digest handoff (owner decision 1)', () => {
         /sha256/i.test(runOf(s)) &&
         new RegExp(`needs\\.build\\.outputs\\.${outName}\\b`).test(`${runOf(s)} ${envText(s)}`),
     );
-    const publishStep = steps.findIndex((s) => /npm publish/.test(runOf(s)));
+    const publishStep = steps.findIndex((s) => /npm (?:stage )?publish/.test(runOf(s)));
     expect(download).toBeGreaterThanOrEqual(0);
     expect(verify).toBeGreaterThan(download);
     expect(publishStep).toBeGreaterThan(verify);
@@ -164,5 +164,14 @@ describe('release.yml tarball digest handoff (owner decision 1)', () => {
     expect(run).toMatch(/tarball/);
     expect(run).toMatch(/!=|!==|\bdiff\b|sha256sum\s+(-c|--check)/);
     expect(run).toMatch(/exit 1/);
+  });
+
+  // npm trusted publishers created with staged publishing (the default since 2026-09-03) let the OIDC token
+  // stage a version but refuse a direct `npm publish` ("OIDC permission denied for this action"). A maintainer
+  // then approves the staged version on npmjs.com with 2FA.
+  it('the publish job stages the packed tarball instead of publishing it directly', () => {
+    const runs = (publish().steps ?? []).map(runOf).filter((r) => /\bnpm\b.*\bpublish\b/.test(r));
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatch(/^npm stage publish "\.\/tarball\/\$TARBALL" --access public$/);
   });
 });
